@@ -5,6 +5,7 @@ import type {
 } from "@/types";
 
 export interface ChartDataPoint {
+  __xKey: string;
   __xLabel: string;
   __yValue: number;
   [key: string]: unknown;
@@ -34,16 +35,16 @@ export type ResolvedChartResult = ResolvedChartData | UnsupportedChartData;
 const MAX_CHART_CATEGORIES = 40;
 
 const CHART_INTENT_REGEX =
-  /\b(?:bar\s*chart|bar\s*graph|barchart|column\s*chart|pie\s*chart|donut\s*chart|line\s*chart|line\s*graph|histogram|chart|graph|plot|diagram|visuali[sz]e|visuali[sz]ation)\b/i;
+  /\b(?:bar\s*chart|bar\s*graph|barchart|bar\s*plot|bar\s*diagram|column\s*chart|pie\s*chart|donut\s*chart|line\s*chart|line\s*graph|histogram|chart|graph|plot|diagram|visuali[sz]e|visuali[sz]ation)\b/i;
 
 const BAR_INTENT_REGEX =
-  /\b(?:bar\s*chart|bar\s*graph|barchart|column\s*chart|histogram)\b/i;
+  /\b(?:bar\s*chart|bar\s*graph|barchart|bar\s*plot|bar\s*diagram|column\s*chart|histogram)\b/i;
 const PIE_INTENT_REGEX = /\b(?:pie\s*chart|donut\s*chart)\b/i;
 const LINE_INTENT_REGEX = /\b(?:line\s*chart|line\s*graph)\b/i;
 
 const ID_LIKE_REGEX = /^(?:id|.*_id|pk_.*)$/i;
 const AGGREGATE_Y_NAME_REGEX =
-  /(?:count|total|sum|avg|average|mean|min|max|num|qty|quantity|amount|revenue|sales|price|cost|score|students?|orders?|users?|customers?|items?|value|freq|frequency|pct|percent|ratio)/i;
+  /(?:count|cnt|total|sum|avg|average|mean|min|max|num|qty|quantity|amount|revenue|sales|price|cost|score|students?|orders?|users?|customers?|items?|value|freq|frequency|pct|percent|ratio)/i;
 const CATEGORY_X_NAME_REGEX =
   /(?:address|city|state|country|region|location|zip|postal|category|type|group|dept|department|name|label|title|status|grade|class|gender|role|month|year|day|date|week|quarter)/i;
 
@@ -328,12 +329,18 @@ export function resolveChartData(
 
   // 3. Build chart data points dynamically from returned rows
   const points: ChartDataPoint[] = [];
+  const labelCounts = new Map<string, number>();
   for (const row of rows) {
     const numericVal = parseNumericValue(row[yKey]);
     if (numericVal === null) continue;
+    const xLabel = formatCategoryValue(row[xKey]);
+    const seen = labelCounts.get(xLabel) ?? 0;
+    labelCounts.set(xLabel, seen + 1);
+    const xKeyUnique = seen === 0 ? xLabel : `${xLabel}__${seen + 1}`;
     points.push({
       ...row,
-      __xLabel: formatCategoryValue(row[xKey]),
+      __xKey: xKeyUnique,
+      __xLabel: xLabel,
       __yValue: numericVal,
     });
   }

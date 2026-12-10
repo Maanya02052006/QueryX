@@ -92,10 +92,16 @@ function BarChartView({ resolved }: { resolved: ResolvedChartData }) {
     [resolved.data]
   );
 
+  const labelByKey = useMemo(
+    () => new Map(resolved.data.map((d) => [d.__xKey, d.__xLabel])),
+    [resolved.data]
+  );
+
   const angleTicks = resolved.data.length > 5 || maxLabelLen > 14;
   const xTickMaxLen = resolved.data.length > 12 ? 12 : 18;
   const bottomMargin = angleTicks ? 42 : 24;
   const xAxisHeight = angleTicks ? 56 : 30;
+  const tickInterval = resolved.data.length > 16 ? "preserveStartEnd" : 0;
 
   return (
     <ResponsiveContainer width="100%" height="100%" minWidth={0}>
@@ -109,8 +115,8 @@ function BarChartView({ resolved }: { resolved: ResolvedChartData }) {
           stroke="#EFEFED"
         />
         <XAxis
-          dataKey="__xLabel"
-          interval={0}
+          dataKey="__xKey"
+          interval={tickInterval}
           height={xAxisHeight}
           tickLine={false}
           axisLine={{ stroke: "#E5E5E3" }}
@@ -122,7 +128,10 @@ function BarChartView({ resolved }: { resolved: ResolvedChartData }) {
           textAnchor={angleTicks ? "end" : "middle"}
           dy={angleTicks ? 4 : 6}
           tickFormatter={(val: string) =>
-            truncateCategoryLabel(String(val), xTickMaxLen)
+            truncateCategoryLabel(
+              labelByKey.get(String(val)) ?? String(val),
+              xTickMaxLen
+            )
           }
           label={{
             value: resolved.xLabel,

@@ -156,14 +156,16 @@ export function SqlCodeBlock({
   const tokens = tokenizeSql(sql);
 
   return (
-    <div className="rounded-xl border border-[#E5E5E3] bg-[#F8F8F7] overflow-hidden">
-      <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-b border-[#E5E5E3] bg-[#F3F3F1]">
+    <div className="rounded-xl border border-[#E5E5E3] dark:border-[#27272E] bg-[#F8F8F7] dark:bg-[#141417] overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-3.5 py-2 border-b border-[#E5E5E3] dark:border-[#27272E] bg-[#F3F3F1] dark:bg-[#18181C]">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-[#6B6B73]">
+          <span className="font-mono text-[11px] font-medium uppercase tracking-wider text-[#6B6B73] dark:text-[#9A9AA6]">
             SQL
           </span>
           {summary && (
-            <span className="text-xs text-[#5A5A62] truncate">· {summary}</span>
+            <span className="text-xs text-[#5A5A62] dark:text-[#A1A1AA] truncate">
+              · {summary}
+            </span>
           )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
@@ -175,7 +177,7 @@ export function SqlCodeBlock({
                 setEditing(true);
               }}
               disabled={disabled}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-[#5A5A62] hover:text-[#111113] hover:bg-[#E8E8E5] transition-colors disabled:opacity-40"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-[#5A5A62] dark:text-[#A1A1AA] hover:text-[#111113] dark:hover:text-[#F4F4F6] hover:bg-[#E8E8E5] dark:hover:bg-[#222228] transition-colors disabled:opacity-40"
               title="Edit and re-run SQL"
             >
               <Pencil className="w-3 h-3" />
@@ -185,13 +187,13 @@ export function SqlCodeBlock({
           <button
             type="button"
             onClick={handleCopy}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-[#5A5A62] hover:text-[#111113] hover:bg-[#E8E8E5] transition-colors"
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-[#5A5A62] dark:text-[#A1A1AA] hover:text-[#111113] dark:hover:text-[#F4F4F6] hover:bg-[#E8E8E5] dark:hover:bg-[#222228] transition-colors"
             title="Copy SQL"
           >
             {copied ? (
               <>
-                <Check className="w-3 h-3 text-[#059669]" />
-                <span className="text-[#059669]">Copied</span>
+                <Check className="w-3 h-3 text-[#059669] dark:text-[#34D399]" />
+                <span className="text-[#059669] dark:text-[#34D399]">Copied</span>
               </>
             ) : (
               <>
@@ -204,19 +206,19 @@ export function SqlCodeBlock({
       </div>
 
       {editing ? (
-        <div className="p-3 bg-white">
+        <div className="p-3 bg-white dark:bg-[#111114]">
           <textarea
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             rows={Math.min(10, Math.max(3, draft.split("\n").length + 1))}
-            className="w-full font-mono text-[13px] leading-relaxed text-[#111113] bg-[#FAFAFA] border border-[#D4D4D0] rounded-lg p-2.5 focus:outline-none focus:border-[#1D4ED8] resize-y"
+            className="w-full font-mono text-[13px] leading-relaxed text-[#111113] dark:text-[#F4F4F6] bg-[#FAFAFA] dark:bg-[#18181C] border border-[#D4D4D0] dark:border-[#363640] rounded-lg p-2.5 focus:outline-none focus:border-[#1D4ED8] dark:focus:border-[#3B82F6] resize-y"
             spellCheck={false}
           />
           <div className="mt-2 flex items-center justify-end gap-2">
             <button
               type="button"
               onClick={() => setEditing(false)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E5E3] bg-white px-2.5 py-1.5 text-xs font-medium text-[#5A5A62] hover:bg-[#F3F3F1]"
+              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E5E3] dark:border-[#27272E] bg-white dark:bg-[#18181C] px-2.5 py-1.5 text-xs font-medium text-[#5A5A62] dark:text-[#D4D4D8] hover:bg-[#F3F3F1] dark:hover:bg-[#1F1F24]"
             >
               <X className="w-3.5 h-3.5" />
               Cancel
@@ -225,7 +227,7 @@ export function SqlCodeBlock({
               type="button"
               onClick={handleRunEdit}
               disabled={disabled || !draft.trim()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] dark:bg-[#3B82F6] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1E40AF] dark:hover:bg-[#2563EB] disabled:opacity-40"
             >
               <Play className="w-3 h-3 fill-current" />
               Run edited SQL
@@ -233,37 +235,52 @@ export function SqlCodeBlock({
           </div>
         </div>
       ) : (
-        <pre className="px-3.5 py-3 overflow-x-auto font-mono text-[13px] leading-[1.6] text-[#111113] bg-white">
+        <pre className="px-3.5 py-3 overflow-x-auto font-mono text-[13px] leading-[1.6] text-[#111113] dark:text-[#E4E4E7] bg-white dark:bg-[#141417]">
           <code>
             {tokens.map((tok, idx) => {
               switch (tok.type) {
                 case "keyword":
                   return (
-                    <span key={idx} className="font-semibold text-[#1D4ED8]">
+                    <span
+                      key={idx}
+                      className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA]"
+                    >
                       {tok.value}
                     </span>
                   );
                 case "string":
                   return (
-                    <span key={idx} className="text-[#047857]">
+                    <span
+                      key={idx}
+                      className="text-[#047857] dark:text-[#34D399]"
+                    >
                       {tok.value}
                     </span>
                   );
                 case "number":
                   return (
-                    <span key={idx} className="text-[#B45309]">
+                    <span
+                      key={idx}
+                      className="text-[#B45309] dark:text-[#FBBF24]"
+                    >
                       {tok.value}
                     </span>
                   );
                 case "comment":
                   return (
-                    <span key={idx} className="text-[#8E8E95] italic">
+                    <span
+                      key={idx}
+                      className="text-[#8E8E95] dark:text-[#71717A] italic"
+                    >
                       {tok.value}
                     </span>
                   );
                 case "ident":
                   return (
-                    <span key={idx} className="text-[#111113] font-medium">
+                    <span
+                      key={idx}
+                      className="text-[#111113] dark:text-[#F4F4F6] font-medium"
+                    >
                       {tok.value}
                     </span>
                   );

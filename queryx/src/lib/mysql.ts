@@ -10,6 +10,14 @@ import type {
   TableSchema,
 } from "@/types";
 import { classifySqlStatement, extractTargetDatabase } from "@/lib/sql-safety";
+import {
+  buildParameterizedBrowse,
+  buildParameterizedDelete,
+  buildParameterizedInsert,
+  buildParameterizedUpdate,
+  formatManageDataError,
+  resolveVerifiedTable,
+} from "@/lib/data-management-utils";
 
 const SYSTEM_DATABASES = new Set([
   "information_schema",
@@ -377,6 +385,200 @@ export async function executeStatements(
     }
 
     return { results, activeDatabase: currentDb };
+  } finally {
+    await conn.end().catch(() => {});
+  }
+}
+
+export interface ManageDataBrowseResult {
+  table: TableSchema;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+async function resolveVerifiedTableForConfig(
+  config: MysqlConnectionInput,
+  tableName: string
+): Promise<TableSchema> {
+  if (!config.database) {
+    throw new Error("Please select an active database before managing records.");
+  }
+  const schema = await getDatabaseSchema(config);
+  return resolveVerifiedTable(schema, tableName);
+}
+
+/**
+ * Browse paginated, optionally filtered records from a schema-verified table.
+ */
+export async function listTableRecords(
+  config: MysqlConnectionInput,
+  options: {
+    table: string;
+    page?: number;
+    pageSize?: number;
+    search?: string;
+  }
+): Promise<ManageDataBrowseResult> {
+  const verifiedTable = await resolveVerifiedTableForConfig(config, options.table);
+  const initialBrowse = buildParameterizedBrowse({
+    table: verifiedTable,
+    page: options.page ?? 1,
+    pageSize: options.pageSize ?? 20,
+    search: options.search,
+  });
+
+  const conn = await openMysqlConnection(config);
+  try {
+    const [countRows] = await conn.query<RowDataPacket[]>(
+      initialBrowse.countQuery.sql,
+      initialBrowse.countQuery.params
+    );
+    const total = Number(countRows[0]?.total ?? 0);
+    const totalPages = Math.max(1, Math.ceil(total / initialBrowse.pageSize));
+    const effectivePage = Math.min(initialBrowse.page, totalPages);
+
+    const browse =
+      effectivePage === initialBrowse.page
+        ? initialBrowse
+        : buildParameterizedBrowse({
+            table: verifiedTable,
+            page: effectivePage,
+            pageSize: initialBrowse.pageSize,
+            search: options.search,
+          });
+
+    const [rawRows] = await conn.query<RowDataPacket[]>(
+      browse.dataQuery.sql,
+      browse.dataQuery.params
+    );
+
+    const serializedRows = rawRows.map((row) => {
+      const obj: Record<string, unknown> = {};
+      for (const col of verifiedTable.columns) {
+        obj[col.name] = serializeValue(row[col.name]);
+      }
+      return obj;
+    });
+
+    return {
+      table: verifiedTable,
+      columns: verifiedTable.columns.map((c) => c.name),
+      rows: serializedRows,
+      total,
+      page: browse.page,
+      pageSize: browse.pageSize,
+      totalPages,
+    };
+  } catch (err) {
+    throw new Error(formatManageDataError(err));
+  } finally {
+    await conn.end().catch(() => {});
+  }
+}
+
+/**
+ * Insert a single validated, parameterized record into a schema-verified table.
+ */
+export async function insertTableRecord(
+  config: MysqlConnectionInput,
+  options: {
+    table: string;
+    values: Record<string, unknown>;
+  }
+): Promise<{ insertId: number | null; affectedRows: number }> {
+  const verifiedTable = await resolveVerifiedTableForConfig(config, options.table);
+  const { sql, params } = buildParameterizedInsert(verifiedTable, options.values);
+
+  const conn = await openMysqlConnection(config);
+  try {
+    const [result] = await conn.query<ResultSetHeader>(sql, params);
+    return {
+      insertId:
+        typeof result.insertId === "number" && result.insertId > 0
+          ? result.insertId
+          : null,
+      affectedRows: result.affectedRows,
+    };
+  } catch (err) {
+    throw new Error(formatManageDataError(err));
+  } finally {
+    await conn.end().catch(() => {});
+  }
+}
+
+/**
+ * Update a single record identified by primary key using parameterized SQL.
+ */
+export async function updateTableRecord(
+  config: MysqlConnectionInput,
+  options: {
+    table: string;
+    primaryKey: Record<string, unknown>;
+    updates: Record<string, unknown>;
+  }
+): Promise<{ affectedRows: number }> {
+  const verifiedTable = await resolveVerifiedTableForConfig(config, options.table);
+  const { sql, params } = buildParameterizedUpdate(
+    verifiedTable,
+    options.primaryKey,
+    options.updates
+  );
+
+  const conn = await openMysqlConnection(config);
+  try {
+    const [result] = await conn.query<ResultSetHeader>(sql, params);
+    if (result.affectedRows === 0) {
+      throw new Error("Record not found or already deleted.");
+    }
+    return { affectedRows: result.affectedRows };
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message === "Record not found or already deleted."
+    ) {
+      throw err;
+    }
+    throw new Error(formatManageDataError(err));
+  } finally {
+    await conn.end().catch(() => {});
+  }
+}
+
+/**
+ * Delete a single record identified by primary key using parameterized SQL.
+ */
+export async function deleteTableRecord(
+  config: MysqlConnectionInput,
+  options: {
+    table: string;
+    primaryKey: Record<string, unknown>;
+  }
+): Promise<{ affectedRows: number }> {
+  const verifiedTable = await resolveVerifiedTableForConfig(config, options.table);
+  const { sql, params } = buildParameterizedDelete(
+    verifiedTable,
+    options.primaryKey
+  );
+
+  const conn = await openMysqlConnection(config);
+  try {
+    const [result] = await conn.query<ResultSetHeader>(sql, params);
+    if (result.affectedRows === 0) {
+      throw new Error("Record not found or already deleted.");
+    }
+    return { affectedRows: result.affectedRows };
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message === "Record not found or already deleted."
+    ) {
+      throw err;
+    }
+    throw new Error(formatManageDataError(err));
   } finally {
     await conn.end().catch(() => {});
   }

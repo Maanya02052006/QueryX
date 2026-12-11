@@ -1,7 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import {
+  ArrowLeft,
   ArrowUp,
   BookOpen,
   Cpu,
@@ -19,6 +21,7 @@ import type {
   SafetyMode,
   SanitizedConnection,
   SavedConnectionProfile,
+  StatementExecutionResult,
 } from "@/types";
 import { Sidebar } from "@/components/Sidebar";
 import { ChatMessage } from "@/components/ChatMessage";
@@ -26,11 +29,22 @@ import { ConnectionModal } from "@/components/ConnectionModal";
 import { AiSettingsModal } from "@/components/AiSettingsModal";
 import { GuideModal } from "@/components/GuideModal";
 import { detectChartRequest } from "@/lib/chart-utils";
-
-const STORAGE_CONVERSATIONS = "queryx_conversations_v1";
-const STORAGE_PROFILES = "queryx_profiles_v1";
-const STORAGE_AI_CONFIG = "queryx_ai_config_v1";
-const STORAGE_SAFETY_MODE = "queryx_safety_mode_v1";
+import {
+  buildEmptyResultInsights,
+  buildResultInsightsKey,
+} from "@/lib/insights-utils";
+import {
+  buildConversationHistory,
+  hasMissingFollowUpContext,
+  isFollowUpQuestion,
+} from "@/lib/conversation-context";
+import {
+  STORAGE_ACTIVE_CONVERSATION,
+  STORAGE_AI_CONFIG,
+  STORAGE_CONVERSATIONS,
+  STORAGE_PROFILES,
+  STORAGE_SAFETY_MODE,
+} from "@/lib/dashboard-utils";
 
 const DEFAULT_AI_CONFIG: AiConfig = {
   provider: "gemini",
@@ -117,6 +131,9 @@ export function QueryXWorkspace() {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [executingMsgId, setExecutingMsgId] = useState<string | null>(null);
+  const [loadingInsightsKeys, setLoadingInsightsKeys] = useState<
+    Record<string, boolean>
+  >({});
 
   // Modals
   const [connectModalOpen, setConnectModalOpen] = useState(false);
@@ -125,16 +142,47 @@ export function QueryXWorkspace() {
 
   const threadBottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const inFlightInsightsRef = useRef<Set<string>>(new Set());
 
   // Load persisted client preferences + check server connection/env status
   useEffect(() => {
     try {
+      const searchParams = new URLSearchParams(window.location.search);
+      const requestedChatId = searchParams.get("chat");
+      const startNew = searchParams.get("new") === "1";
+      const storedActiveId = localStorage.getItem(STORAGE_ACTIVE_CONVERSATION);
+
       const rawConvs = localStorage.getItem(STORAGE_CONVERSATIONS);
       if (rawConvs) {
         const parsed = JSON.parse(rawConvs) as Conversation[];
         if (Array.isArray(parsed) && parsed.length > 0) {
-          setConversations(parsed);
-          setActiveConvId(parsed[0].id);
+          if (startNew) {
+            const existingEmpty = parsed.find((c) => c.messages.length === 0);
+            if (existingEmpty) {
+              setConversations(parsed);
+              setActiveConvId(existingEmpty.id);
+            } else {
+              const fresh = createEmptyConversation();
+              setConversations([fresh, ...parsed]);
+              setActiveConvId(fresh.id);
+            }
+            window.history.replaceState(null, "", "/workspace");
+            setTimeout(() => textareaRef.current?.focus(), 60);
+          } else {
+            setConversations(parsed);
+            const matchedRequested = requestedChatId
+              ? parsed.find((c) => c.id === requestedChatId)
+              : undefined;
+            const matchedStored = storedActiveId
+              ? parsed.find((c) => c.id === storedActiveId)
+              : undefined;
+            setActiveConvId(
+              matchedRequested?.id ?? matchedStored?.id ?? parsed[0].id
+            );
+            if (requestedChatId) {
+              window.history.replaceState(null, "", "/workspace");
+            }
+          }
         }
       }
 
@@ -196,6 +244,15 @@ export function QueryXWorkspace() {
 
   // Persist client states
   useEffect(() => {
+    if (!hydrated || !activeConvId) return;
+    try {
+      localStorage.setItem(STORAGE_ACTIVE_CONVERSATION, activeConvId);
+    } catch {
+      // ignore
+    }
+  }, [activeConvId, hydrated]);
+
+  useEffect(() => {
     if (!hydrated) return;
     try {
       localStorage.setItem(STORAGE_CONVERSATIONS, JSON.stringify(conversations));
@@ -249,6 +306,120 @@ export function QueryXWorkspace() {
       );
     },
     []
+  );
+
+  const enrichInitialResults = useCallback(
+    (results?: StatementExecutionResult[]): StatementExecutionResult[] | undefined => {
+      if (!results) return undefined;
+      return results.map((r) => {
+        if (r && r.success && Array.isArray(r.rows) && r.rows.length === 0 && !r.insights) {
+          return { ...r, insights: buildEmptyResultInsights(r.sql) };
+        }
+        return r;
+      });
+    },
+    []
+  );
+
+  const triggerInsightsForResults = useCallback(
+    (params: {
+      convId: string;
+      messageId: string;
+      results?: StatementExecutionResult[];
+      userPrompt?: string;
+      forceIndices?: number[];
+    }) => {
+      const { convId, messageId, results, userPrompt, forceIndices } = params;
+      if (!results || results.length === 0) return;
+
+      results.forEach((result, idx) => {
+        if (!result || !result.success || !Array.isArray(result.rows)) return;
+        if (result.rows.length === 0) return;
+
+        const force = Boolean(forceIndices?.includes(idx));
+        if (!force && (result.insights || result.insightsError)) return;
+
+        const dedupeKey = buildResultInsightsKey(messageId, idx, result);
+        if (inFlightInsightsRef.current.has(dedupeKey)) return;
+
+        const stateKey = `${messageId}:${idx}`;
+        inFlightInsightsRef.current.add(dedupeKey);
+        setLoadingInsightsKeys((prev) => ({ ...prev, [stateKey]: true }));
+
+        void (async () => {
+          try {
+            const res = await fetch("/api/insights", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                result: {
+                  sql: result.sql,
+                  summary: result.summary,
+                  kind: result.kind,
+                  success: result.success,
+                  durationMs: result.durationMs,
+                  columns: result.columns,
+                  rows: result.rows,
+                  totalReturned: result.totalReturned,
+                  truncated: result.truncated,
+                },
+                userPrompt,
+                aiConfig,
+              }),
+            });
+            const data = (await res.json()) as {
+              ok?: boolean;
+              insights?: StatementExecutionResult["insights"];
+              error?: string;
+            };
+            if (!res.ok || !data.ok || !data.insights) {
+              throw new Error(
+                data.error || "Unable to analyze query results."
+              );
+            }
+
+            updateConversation(convId, (c) => ({
+              ...c,
+              messages: c.messages.map((m) => {
+                if (m.id !== messageId || !m.results?.[idx]) return m;
+                const nextResults = [...m.results];
+                nextResults[idx] = {
+                  ...nextResults[idx],
+                  insights: data.insights,
+                  insightsError: undefined,
+                };
+                return { ...m, results: nextResults };
+              }),
+            }));
+          } catch (err) {
+            const errMessage =
+              err instanceof Error
+                ? err.message
+                : "Unable to generate data insights.";
+            updateConversation(convId, (c) => ({
+              ...c,
+              messages: c.messages.map((m) => {
+                if (m.id !== messageId || !m.results?.[idx]) return m;
+                const nextResults = [...m.results];
+                nextResults[idx] = {
+                  ...nextResults[idx],
+                  insightsError: errMessage,
+                };
+                return { ...m, results: nextResults };
+              }),
+            }));
+          } finally {
+            inFlightInsightsRef.current.delete(dedupeKey);
+            setLoadingInsightsKeys((prev) => {
+              const next = { ...prev };
+              delete next[stateKey];
+              return next;
+            });
+          }
+        })();
+      });
+    },
+    [aiConfig, updateConversation]
   );
 
   const handleNewChat = () => {
@@ -340,29 +511,38 @@ export function QueryXWorkspace() {
     }
 
     const convId = activeConversation.id;
+    const isFollowUp =
+      !isRawSql && isFollowUpQuestion(prompt, activeConversation.messages);
     const userMsg: ChatMessageType = {
       id: `msg_${Date.now()}_u`,
       role: "user",
       content: prompt,
       createdAt: Date.now(),
+      isFollowUp: isFollowUp || undefined,
     };
 
-    const priorHistory = activeConversation.messages
-      .filter((m) => !m.error)
-      .slice(-8)
-      .map((m) => {
-        if (m.role === "user") {
-          return { role: "user" as const, content: m.content };
-        }
-        const sqlSummary =
-          m.statements?.map((s) => s.sql).join("\n") ?? "";
-        return {
-          role: "assistant" as const,
-          content: sqlSummary
-            ? `${m.content}\nSQL:\n${sqlSummary}`
-            : m.content,
-        };
-      });
+    if (!isRawSql && hasMissingFollowUpContext(prompt, activeConversation.messages)) {
+      const clarifyMsg: ChatMessageType = {
+        id: `msg_${Date.now()}_a`,
+        role: "assistant",
+        content:
+          "I don't have a previous query or result in this chat to reference yet. Please specify which table, metric, or filter you'd like to start with (for example: \"Show the number of students in each year\").",
+        createdAt: Date.now(),
+        statements: [],
+        results: [],
+        status: "info",
+      };
+      updateConversation(convId, (c) => ({
+        ...c,
+        title: c.messages.length === 0 ? deriveTitle(prompt) : c.title,
+        updatedAt: Date.now(),
+        messages: [...c.messages, userMsg, clarifyMsg],
+      }));
+      if (!overridePrompt) setInput("");
+      return;
+    }
+
+    const priorHistory = buildConversationHistory(activeConversation.messages);
 
     updateConversation(convId, (c) => ({
       ...c,
@@ -392,13 +572,15 @@ export function QueryXWorkspace() {
         if (data.connection) setConnection(data.connection);
         if (data.schema) setSchema(data.schema);
 
+        const initialResults = enrichInitialResults(data.results);
+        const msgId = `msg_${Date.now()}_a`;
         const assistantMsg: ChatMessageType = {
-          id: `msg_${Date.now()}_a`,
+          id: msgId,
           role: "assistant",
           content: "Executed direct SQL statement.",
           createdAt: Date.now(),
           statements: data.statements,
-          results: data.results,
+          results: initialResults,
           chart: detectChartRequest(rawSql) ?? undefined,
           status: data.status,
         };
@@ -408,6 +590,13 @@ export function QueryXWorkspace() {
           updatedAt: Date.now(),
           messages: [...c.messages, assistantMsg],
         }));
+
+        triggerInsightsForResults({
+          convId,
+          messageId: msgId,
+          results: initialResults,
+          userPrompt: rawSql,
+        });
       } else {
         const res = await fetch("/api/chat", {
           method: "POST",
@@ -427,13 +616,15 @@ export function QueryXWorkspace() {
         if (data.connection) setConnection(data.connection);
         if (data.schema) setSchema(data.schema);
 
+        const initialResults = enrichInitialResults(data.results);
+        const msgId = `msg_${Date.now()}_a`;
         const assistantMsg: ChatMessageType = {
-          id: `msg_${Date.now()}_a`,
+          id: msgId,
           role: "assistant",
           content: data.reply,
           createdAt: Date.now(),
           statements: data.statements,
-          results: data.results,
+          results: initialResults,
           chart: data.chart ?? detectChartRequest(prompt) ?? undefined,
           status: data.status,
         };
@@ -443,6 +634,13 @@ export function QueryXWorkspace() {
           updatedAt: Date.now(),
           messages: [...c.messages, assistantMsg],
         }));
+
+        triggerInsightsForResults({
+          convId,
+          messageId: msgId,
+          results: initialResults,
+          userPrompt: prompt,
+        });
       }
     } catch (err) {
       const assistantErr: ChatMessageType = {
@@ -487,6 +685,7 @@ export function QueryXWorkspace() {
       if (data.connection) setConnection(data.connection);
       if (data.schema) setSchema(data.schema);
 
+      const initialResults = enrichInitialResults(data.results);
       updateConversation(activeConversation.id, (c) => ({
         ...c,
         messages: c.messages.map((m) =>
@@ -494,12 +693,18 @@ export function QueryXWorkspace() {
             ? {
                 ...m,
                 statements: data.statements,
-                results: data.results,
+                results: initialResults,
                 status: data.status,
               }
             : m
         ),
       }));
+
+      triggerInsightsForResults({
+        convId: activeConversation.id,
+        messageId,
+        results: initialResults,
+      });
     } catch (err) {
       updateConversation(activeConversation.id, (c) => ({
         ...c,
@@ -557,6 +762,8 @@ export function QueryXWorkspace() {
       if (data.connection) setConnection(data.connection);
       if (data.schema) setSchema(data.schema);
 
+      const editedResults = enrichInitialResults(data.results);
+
       updateConversation(activeConversation.id, (c) => ({
         ...c,
         messages: c.messages.map((m) => {
@@ -566,8 +773,8 @@ export function QueryXWorkspace() {
             nextStatements[stmtIndex] = data.statements[0];
           }
           const nextResults = [...(m.results ?? [])];
-          if (data.results?.[0]) {
-            nextResults[stmtIndex] = data.results[0];
+          if (editedResults?.[0]) {
+            nextResults[stmtIndex] = editedResults[0];
           }
           const executedCount = nextResults.filter(Boolean).length;
           const anyError = nextResults.some((r) => r && !r.success);
@@ -587,6 +794,17 @@ export function QueryXWorkspace() {
           };
         }),
       }));
+
+      if (editedResults?.[0]) {
+        const targetedResults: StatementExecutionResult[] = [];
+        targetedResults[stmtIndex] = editedResults[0];
+        triggerInsightsForResults({
+          convId: activeConversation.id,
+          messageId,
+          results: targetedResults,
+          forceIndices: [stmtIndex],
+        });
+      }
     } catch (err) {
       updateConversation(activeConversation.id, (c) => ({
         ...c,
@@ -632,9 +850,11 @@ export function QueryXWorkspace() {
       if (!res.ok || !data.ok) {
         throw new Error(data.error || "Could not preview table.");
       }
-      const result = data.result;
+      const initialResults = enrichInitialResults([data.result]);
+      const result = initialResults?.[0] ?? data.result;
+      const msgId = `msg_${Date.now()}_a`;
       const assistantMsg: ChatMessageType = {
-        id: `msg_${Date.now()}_a`,
+        id: msgId,
         role: "assistant",
         content: `Showing up to 50 rows from \`${tableName}\`.`,
         createdAt: Date.now(),
@@ -646,7 +866,7 @@ export function QueryXWorkspace() {
             requiresConfirmation: false,
           },
         ],
-        results: [result],
+        results: initialResults ?? [result],
         status: "executed",
       };
       updateConversation(convId, (c) => ({
@@ -654,6 +874,13 @@ export function QueryXWorkspace() {
         updatedAt: Date.now(),
         messages: [...c.messages, assistantMsg],
       }));
+
+      triggerInsightsForResults({
+        convId,
+        messageId: msgId,
+        results: initialResults ?? [result],
+        userPrompt: `Preview rows of ${tableName}`,
+      });
     } catch (err) {
       const assistantErr: ChatMessageType = {
         id: `msg_${Date.now()}_err`,
@@ -673,6 +900,45 @@ export function QueryXWorkspace() {
     }
   };
 
+  const handleRetryInsights = useCallback(
+    (messageId: string, stmtIndex: number) => {
+      if (!activeConversation) return;
+      const msgIdx = activeConversation.messages.findIndex(
+        (m) => m.id === messageId
+      );
+      if (msgIdx === -1) return;
+      const msg = activeConversation.messages[msgIdx];
+      const result = msg.results?.[stmtIndex];
+      if (!result) return;
+
+      const prevUserPrompt = [...activeConversation.messages.slice(0, msgIdx)]
+        .reverse()
+        .find((m) => m.role === "user")?.content;
+
+      updateConversation(activeConversation.id, (c) => ({
+        ...c,
+        messages: c.messages.map((m) => {
+          if (m.id !== messageId || !m.results?.[stmtIndex]) return m;
+          const nextResults = [...m.results];
+          nextResults[stmtIndex] = {
+            ...nextResults[stmtIndex],
+            insightsError: undefined,
+          };
+          return { ...m, results: nextResults };
+        }),
+      }));
+
+      triggerInsightsForResults({
+        convId: activeConversation.id,
+        messageId,
+        results: msg.results,
+        userPrompt: prevUserPrompt,
+        forceIndices: [stmtIndex],
+      });
+    },
+    [activeConversation, triggerInsightsForResults, updateConversation]
+  );
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -683,7 +949,7 @@ export function QueryXWorkspace() {
   const messages = activeConversation?.messages ?? [];
 
   return (
-    <div className="h-screen w-full flex bg-white text-[#111113] overflow-hidden">
+    <div className="h-full w-full flex bg-white dark:bg-[#0C0C0E] text-[#111113] dark:text-[#F4F4F6] overflow-hidden">
       <Sidebar
         desktopOpen={desktopSidebarOpen}
         mobileOpen={mobileSidebarOpen}
@@ -707,10 +973,19 @@ export function QueryXWorkspace() {
       />
 
       {/* Main Column */}
-      <div className="flex-1 min-w-0 flex flex-col h-full bg-white">
-        {/* Top Bar */}
-        <header className="h-13 shrink-0 px-4 border-b border-[#E5E5E3] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex-1 min-w-0 flex flex-col h-full bg-white dark:bg-[#0C0C0E]">
+        {/* Workspace Toolbar */}
+        <div className="h-12 shrink-0 px-3 sm:px-4 border-b border-[#E5E5E3] dark:border-[#27272E] bg-[#FAFAFA] dark:bg-[#111114] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Link
+              href="/dashboard"
+              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E5E3] dark:border-[#27272E] bg-white dark:bg-[#18181C] hover:bg-[#F3F3F1] dark:hover:bg-[#1F1F24] px-2 py-1 text-xs font-medium text-[#5A5A62] dark:text-[#D4D4D8] hover:text-[#111113] dark:hover:text-[#F4F4F6] transition-colors shrink-0"
+              title="Back to Dashboard"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Dashboard</span>
+            </Link>
+
             <button
               type="button"
               onClick={() => {
@@ -720,20 +995,34 @@ export function QueryXWorkspace() {
                   setDesktopSidebarOpen((v) => !v);
                 }
               }}
-              className="p-1.5 rounded-lg text-[#5A5A62] hover:text-[#111113] hover:bg-[#F3F3F1] transition-colors"
-              title="Toggle sidebar"
+              className="inline-flex items-center gap-1.5 p-1.5 rounded-lg text-[#5A5A62] dark:text-[#A1A1AA] hover:text-[#111113] dark:hover:text-[#F4F4F6] hover:bg-[#EFEFED] dark:hover:bg-[#1F1F24] transition-colors shrink-0"
+              title="Toggle schema & chats sidebar"
             >
               <PanelLeft className="w-4 h-4" />
             </button>
 
+            <div className="hidden lg:flex items-center gap-1.5 min-w-0 pr-1">
+              <span className="text-xs font-semibold text-[#111113] dark:text-[#F4F4F6] shrink-0">
+                Query Workspace
+              </span>
+              {activeConversation?.title && (
+                <>
+                  <span className="text-[#D4D4D0] dark:text-[#363640]">·</span>
+                  <span className="text-xs text-[#6B6B73] dark:text-[#9A9AA6] truncate max-w-[160px]">
+                    {activeConversation.title}
+                  </span>
+                </>
+              )}
+            </div>
+
             <button
               type="button"
               onClick={() => setConnectModalOpen(true)}
-              className="inline-flex items-center gap-2 rounded-lg border border-[#E5E5E3] bg-[#F8F8F7] hover:bg-[#EFEFED] px-2.5 py-1 text-xs font-medium text-[#111113] transition-colors truncate"
+              className="inline-flex items-center gap-2 rounded-lg border border-[#E5E5E3] dark:border-[#27272E] bg-white dark:bg-[#18181C] hover:bg-[#F3F3F1] dark:hover:bg-[#1F1F24] px-2.5 py-1 text-xs font-medium text-[#111113] dark:text-[#F4F4F6] transition-colors truncate"
             >
               <span
                 className={`w-2 h-2 rounded-full shrink-0 ${
-                  connection ? "bg-[#059669]" : "bg-[#D4D4D0]"
+                  connection ? "bg-[#059669]" : "bg-[#D4D4D0] dark:bg-[#52525B]"
                 }`}
               />
               <span className="truncate">
@@ -747,13 +1036,13 @@ export function QueryXWorkspace() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <div className="hidden sm:flex items-center gap-1.5 rounded-lg border border-[#E5E5E3] bg-[#F8F8F7] px-2 py-1 text-xs text-[#5A5A62]">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#6B6B73]" />
+            <div className="hidden sm:flex items-center gap-1.5 rounded-lg border border-[#E5E5E3] dark:border-[#27272E] bg-white dark:bg-[#18181C] px-2 py-1 text-xs text-[#5A5A62] dark:text-[#A1A1AA]">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#6B6B73] dark:text-[#9A9AA6]" />
               <select
                 value={safetyMode}
                 onChange={(e) => setSafetyMode(e.target.value as SafetyMode)}
                 aria-label="Execution safety mode"
-                className="bg-transparent text-xs font-medium text-[#111113] focus:outline-none cursor-pointer"
+                className="bg-transparent text-xs font-medium text-[#111113] dark:text-[#F4F4F6] focus:outline-none cursor-pointer dark:[color-scheme:dark]"
               >
                 <option value="balanced">Balanced safety</option>
                 <option value="confirm_all">Confirm writes</option>
@@ -764,9 +1053,9 @@ export function QueryXWorkspace() {
             <button
               type="button"
               onClick={() => setAiModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E5E3] bg-white hover:bg-[#F8F8F7] px-2.5 py-1 text-xs font-medium text-[#3F3F46] transition-colors"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E5E3] dark:border-[#27272E] bg-white dark:bg-[#18181C] hover:bg-[#F3F3F1] dark:hover:bg-[#1F1F24] px-2.5 py-1 text-xs font-medium text-[#3F3F46] dark:text-[#D4D4D8] transition-colors"
             >
-              <Cpu className="w-3.5 h-3.5 text-[#6B6B73]" />
+              <Cpu className="w-3.5 h-3.5 text-[#6B6B73] dark:text-[#9A9AA6]" />
               <span className="hidden sm:inline font-mono">
                 {aiConfig.model}
               </span>
@@ -776,13 +1065,13 @@ export function QueryXWorkspace() {
             <button
               type="button"
               onClick={() => setGuideModalOpen(true)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E5E3] bg-white hover:bg-[#F8F8F7] px-2.5 py-1 text-xs font-medium text-[#3F3F46] transition-colors"
+              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E5E3] dark:border-[#27272E] bg-white dark:bg-[#18181C] hover:bg-[#F3F3F1] dark:hover:bg-[#1F1F24] px-2.5 py-1 text-xs font-medium text-[#3F3F46] dark:text-[#D4D4D8] transition-colors"
             >
-              <BookOpen className="w-3.5 h-3.5 text-[#6B6B73]" />
+              <BookOpen className="w-3.5 h-3.5 text-[#6B6B73] dark:text-[#9A9AA6]" />
               <span className="hidden sm:inline">Guide</span>
             </button>
           </div>
-        </header>
+        </div>
 
         {/* Thread Area */}
         <main className="flex-1 overflow-y-auto px-4 sm:px-6">
@@ -790,10 +1079,10 @@ export function QueryXWorkspace() {
             {messages.length === 0 ? (
               <div className="pt-8 pb-6 space-y-8">
                 <div className="space-y-2">
-                  <h1 className="text-2xl sm:text-[28px] font-semibold tracking-tight text-[#111113]">
+                  <h2 className="text-2xl sm:text-[28px] font-semibold tracking-tight text-[#111113] dark:text-[#F4F4F6]">
                     Talk to your MySQL database
-                  </h1>
-                  <p className="text-[15px] text-[#5A5A62] leading-relaxed max-w-xl">
+                  </h2>
+                  <p className="text-[15px] text-[#5A5A62] dark:text-[#A1A1AA] leading-relaxed max-w-xl">
                     Create databases, design tables, edit records, and retrieve
                     answers in plain English—without writing boilerplate SQL.
                   </p>
@@ -801,12 +1090,12 @@ export function QueryXWorkspace() {
 
                 {/* Simple 2-step readiness bar when needed */}
                 {(!connection || !isAiReady || connectionError) && (
-                  <div className="rounded-2xl border border-[#E5E5E3] bg-[#F8F8F7] p-4 space-y-3">
-                    <div className="text-xs font-semibold uppercase tracking-wider text-[#6B6B73]">
+                  <div className="rounded-2xl border border-[#E5E5E3] dark:border-[#27272E] bg-[#F8F8F7] dark:bg-[#141417] p-4 space-y-3">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-[#6B6B73] dark:text-[#9A9AA6]">
                       Get started in 2 quick steps
                     </div>
                     {connectionError && (
-                      <div className="text-xs text-[#DC2626] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2">
+                      <div className="text-xs text-[#DC2626] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#450A0A]/40 border border-[#FECACA] dark:border-[#7F1D1D] rounded-lg px-3 py-2">
                         {connectionError}
                       </div>
                     )}
@@ -814,15 +1103,15 @@ export function QueryXWorkspace() {
                       <button
                         type="button"
                         onClick={() => setConnectModalOpen(true)}
-                        className="flex items-center justify-between rounded-xl border border-[#E5E5E3] bg-white px-3.5 py-3 text-left hover:border-[#D4D4D0] transition-colors"
+                        className="flex items-center justify-between rounded-xl border border-[#E5E5E3] dark:border-[#27272E] bg-white dark:bg-[#18181C] px-3.5 py-3 text-left hover:border-[#D4D4D0] dark:hover:border-[#363640] transition-colors"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
-                          <Database className="w-4 h-4 text-[#111113] shrink-0" />
+                          <Database className="w-4 h-4 text-[#111113] dark:text-[#F4F4F6] shrink-0" />
                           <div className="min-w-0">
-                            <div className="text-xs font-semibold text-[#111113]">
+                            <div className="text-xs font-semibold text-[#111113] dark:text-[#F4F4F6]">
                               1. Connect MySQL
                             </div>
-                            <div className="text-[11px] text-[#6B6B73] truncate">
+                            <div className="text-[11px] text-[#6B6B73] dark:text-[#9A9AA6] truncate">
                               {connection
                                 ? `${connection.user}@${connection.host}`
                                 : "Localhost or remote host"}
@@ -832,8 +1121,8 @@ export function QueryXWorkspace() {
                         <span
                           className={`text-[11px] font-medium px-2 py-0.5 rounded-md ${
                             connection
-                              ? "bg-[#ECFDF5] text-[#059669]"
-                              : "bg-[#F3F3F1] text-[#5A5A62]"
+                              ? "bg-[#ECFDF5] dark:bg-[#064E3B]/50 text-[#059669] dark:text-[#34D399]"
+                              : "bg-[#F3F3F1] dark:bg-[#222228] text-[#5A5A62] dark:text-[#A1A1AA]"
                           }`}
                         >
                           {connection ? "Ready" : "Setup"}
@@ -843,15 +1132,15 @@ export function QueryXWorkspace() {
                       <button
                         type="button"
                         onClick={() => setAiModalOpen(true)}
-                        className="flex items-center justify-between rounded-xl border border-[#E5E5E3] bg-white px-3.5 py-3 text-left hover:border-[#D4D4D0] transition-colors"
+                        className="flex items-center justify-between rounded-xl border border-[#E5E5E3] dark:border-[#27272E] bg-white dark:bg-[#18181C] px-3.5 py-3 text-left hover:border-[#D4D4D0] dark:hover:border-[#363640] transition-colors"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
-                          <Cpu className="w-4 h-4 text-[#111113] shrink-0" />
+                          <Cpu className="w-4 h-4 text-[#111113] dark:text-[#F4F4F6] shrink-0" />
                           <div className="min-w-0">
-                            <div className="text-xs font-semibold text-[#111113]">
+                            <div className="text-xs font-semibold text-[#111113] dark:text-[#F4F4F6]">
                               2. Configure AI Model
                             </div>
-                            <div className="text-[11px] text-[#6B6B73] truncate">
+                            <div className="text-[11px] text-[#6B6B73] dark:text-[#9A9AA6] truncate">
                               {aiConfig.provider} · {aiConfig.model}
                             </div>
                           </div>
@@ -859,8 +1148,8 @@ export function QueryXWorkspace() {
                         <span
                           className={`text-[11px] font-medium px-2 py-0.5 rounded-md ${
                             isAiReady
-                              ? "bg-[#ECFDF5] text-[#059669]"
-                              : "bg-[#FFFBEB] text-[#B45309]"
+                              ? "bg-[#ECFDF5] dark:bg-[#064E3B]/50 text-[#059669] dark:text-[#34D399]"
+                              : "bg-[#FFFBEB] dark:bg-[#78350F]/40 text-[#B45309] dark:text-[#FBBF24]"
                           }`}
                         >
                           {isAiReady ? "Ready" : "Add key"}
@@ -872,7 +1161,7 @@ export function QueryXWorkspace() {
 
                 {/* Practical prompt starters */}
                 <div className="space-y-2.5">
-                  <div className="text-xs font-medium text-[#8E8E95]">
+                  <div className="text-xs font-medium text-[#8E8E95] dark:text-[#71717A]">
                     Try asking
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -884,12 +1173,12 @@ export function QueryXWorkspace() {
                           setInput(item.prompt);
                           textareaRef.current?.focus();
                         }}
-                        className="group rounded-xl border border-[#E5E5E3] bg-white hover:bg-[#F8F8F7] hover:border-[#D4D4D0] px-4 py-3 text-left transition-colors"
+                        className="group rounded-xl border border-[#E5E5E3] dark:border-[#27272E] bg-white dark:bg-[#141417] hover:bg-[#F8F8F7] dark:hover:bg-[#1A1A1F] hover:border-[#D4D4D0] dark:hover:border-[#363640] px-4 py-3 text-left transition-colors"
                       >
-                        <div className="text-xs font-semibold text-[#111113]">
+                        <div className="text-xs font-semibold text-[#111113] dark:text-[#F4F4F6]">
                           {item.label}
                         </div>
-                        <div className="mt-1 text-[13px] text-[#5A5A62] leading-snug">
+                        <div className="mt-1 text-[13px] text-[#5A5A62] dark:text-[#A1A1AA] leading-snug">
                           “{item.prompt}”
                         </div>
                       </button>
@@ -899,24 +1188,40 @@ export function QueryXWorkspace() {
               </div>
             ) : (
               <div className="space-y-6">
-                {messages.map((msg) => (
-                  <ChatMessage
-                    key={msg.id}
-                    message={msg}
-                    isExecuting={executingMsgId === msg.id}
-                    onConfirmExecute={handleConfirmExecute}
-                    onCancelPending={handleCancelPending}
-                    onRunEditedSql={handleRunEditedSql}
-                  />
-                ))}
+                {messages.map((msg, mIdx) => {
+                  const precedingUserQuestion =
+                    msg.role === "assistant"
+                      ? [...messages.slice(0, mIdx)]
+                          .reverse()
+                          .find((m) => m.role === "user")?.content
+                      : undefined;
+                  return (
+                    <ChatMessage
+                      key={msg.id}
+                      message={msg}
+                      conversationId={activeConversation?.id}
+                      conversationTitle={activeConversation?.title}
+                      userQuestion={precedingUserQuestion}
+                      databaseName={
+                        schema?.database ?? connection?.database ?? null
+                      }
+                      isExecuting={executingMsgId === msg.id}
+                      loadingInsightsKeys={loadingInsightsKeys}
+                      onConfirmExecute={handleConfirmExecute}
+                      onCancelPending={handleCancelPending}
+                      onRunEditedSql={handleRunEditedSql}
+                      onRetryInsights={handleRetryInsights}
+                    />
+                  );
+                })}
 
                 {sending && (
                   <div className="flex items-start gap-3">
-                    <div className="w-7 h-7 rounded-lg bg-[#111113] text-white flex items-center justify-center font-mono text-[10px] font-bold shrink-0">
+                    <div className="w-7 h-7 rounded-lg bg-[#111113] dark:bg-[#F4F4F6] text-white dark:text-[#111113] flex items-center justify-center font-mono text-[10px] font-bold shrink-0">
                       QX
                     </div>
-                    <div className="inline-flex items-center gap-2 rounded-xl border border-[#E5E5E3] bg-[#F8F8F7] px-3.5 py-2 text-xs text-[#5A5A62]">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#111113]" />
+                    <div className="inline-flex items-center gap-2 rounded-xl border border-[#E5E5E3] dark:border-[#27272E] bg-[#F8F8F7] dark:bg-[#141417] px-3.5 py-2 text-xs text-[#5A5A62] dark:text-[#A1A1AA]">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#111113] dark:text-[#F4F4F6]" />
                       <span>Translating & running query…</span>
                     </div>
                   </div>
@@ -928,9 +1233,9 @@ export function QueryXWorkspace() {
         </main>
 
         {/* Bottom Composer */}
-        <footer className="shrink-0 px-4 sm:px-6 pb-4 pt-2 bg-white">
+        <footer className="shrink-0 px-4 sm:px-6 pb-4 pt-2 bg-white dark:bg-[#0C0C0E]">
           <div className="max-w-3xl mx-auto">
-            <div className="rounded-2xl border border-[#D4D4D0] bg-white shadow-[0_2px_10px_rgba(0,0,0,0.03)] focus-within:border-[#111113] transition-colors">
+            <div className="rounded-2xl border border-[#D4D4D0] dark:border-[#363640] bg-white dark:bg-[#141417] shadow-[0_2px_10px_rgba(0,0,0,0.03)] dark:shadow-none focus-within:border-[#1D4ED8] dark:focus-within:border-[#3B82F6] transition-colors">
               <textarea
                 ref={textareaRef}
                 value={input}
@@ -944,15 +1249,18 @@ export function QueryXWorkspace() {
                       : "Ask to create a new database, switch databases, or inspect existing ones…"
                     : "Connect MySQL first, then describe what you want to create or query…"
                 }
-                className="w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] text-[#111113] placeholder:text-[#9CA3AF] focus:outline-none max-h-40"
+                className="w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] text-[#111113] dark:text-[#F4F4F6] placeholder:text-[#9CA3AF] dark:placeholder:text-[#71717A] focus:outline-none max-h-40"
               />
               <div className="flex items-center justify-between px-3 pb-2.5 pt-1">
-                <div className="text-[11px] text-[#8E8E95]">
+                <div className="text-[11px] text-[#8E8E95] dark:text-[#71717A]">
                   <span className="hidden sm:inline">
                     Enter to send · Shift+Enter for new line ·{" "}
                   </span>
                   <span>
-                    Prefix <code className="font-mono text-[#5A5A62]">/sql</code>{" "}
+                    Prefix{" "}
+                    <code className="font-mono text-[#5A5A62] dark:text-[#A1A1AA]">
+                      /sql
+                    </code>{" "}
                     for raw SQL
                   </span>
                 </div>
@@ -960,7 +1268,7 @@ export function QueryXWorkspace() {
                   type="button"
                   onClick={() => sendMessage()}
                   disabled={sending || !input.trim()}
-                  className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-[#111113] text-white hover:bg-[#27272A] disabled:bg-[#E5E5E3] disabled:text-[#9CA3AF] transition-colors"
+                  className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-[#1D4ED8] dark:bg-[#3B82F6] text-white hover:bg-[#1E40AF] dark:hover:bg-[#2563EB] disabled:bg-[#E5E5E3] dark:disabled:bg-[#27272E] disabled:text-[#9CA3AF] dark:disabled:text-[#71717A] transition-colors"
                   aria-label="Send message"
                 >
                   {sending ? (

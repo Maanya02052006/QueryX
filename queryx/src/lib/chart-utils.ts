@@ -34,12 +34,26 @@ export type ResolvedChartResult = ResolvedChartData | UnsupportedChartData;
 
 const MAX_CHART_CATEGORIES = 40;
 
+export const PIE_CHART_COLORS = [
+  "#1D4ED8",
+  "#0EA5E9",
+  "#10B981",
+  "#F59E0B",
+  "#8B5CF6",
+  "#EC4899",
+  "#14B8A6",
+  "#F97316",
+  "#6366F1",
+  "#64748B",
+] as const;
+
 const CHART_INTENT_REGEX =
-  /\b(?:bar\s*chart|bar\s*graph|barchart|bar\s*plot|bar\s*diagram|column\s*chart|pie\s*chart|donut\s*chart|line\s*chart|line\s*graph|histogram|chart|graph|plot|diagram|visuali[sz]e|visuali[sz]ation)\b/i;
+  /\b(?:bar\s*chart|bar\s*graph|barchart|bar\s*plot|bar\s*diagram|column\s*chart|pie\s*chart|pie\s*graph|piechart|donut\s*chart|donut\s*graph|doughnut\s*chart|line\s*chart|line\s*graph|histogram|chart|graph|plot|diagram|visuali[sz]e|visuali[sz]ation)\b/i;
 
 const BAR_INTENT_REGEX =
   /\b(?:bar\s*chart|bar\s*graph|barchart|bar\s*plot|bar\s*diagram|column\s*chart|histogram)\b/i;
-const PIE_INTENT_REGEX = /\b(?:pie\s*chart|donut\s*chart)\b/i;
+const PIE_INTENT_REGEX =
+  /\b(?:pie\s*chart|pie\s*graph|piechart|donut\s*chart|donut\s*graph|doughnut\s*chart)\b/i;
 const LINE_INTENT_REGEX = /\b(?:line\s*chart|line\s*graph)\b/i;
 
 const ID_LIKE_REGEX = /^(?:id|.*_id|pk_.*)$/i;
@@ -50,7 +64,7 @@ const CATEGORY_X_NAME_REGEX =
 
 /**
  * Detect whether the user's natural-language prompt asks for a graphical chart.
- * Currently defaults generic chart requests to "bar" (extensible for pie/line).
+ * Recognizes explicit bar/pie/line chart requests and defaults generic requests to "bar".
  */
 export function detectChartRequest(prompt: string): ChartConfig | null {
   const trimmed = prompt.trim();
@@ -58,13 +72,27 @@ export function detectChartRequest(prompt: string): ChartConfig | null {
     return null;
   }
 
+  const candidates: Array<{ type: ChartType; index: number }> = [];
+  const collectLastIndex = (regex: RegExp, chartType: ChartType) => {
+    const globalRegex = new RegExp(regex.source, "gi");
+    let match: RegExpExecArray | null;
+    let lastIdx = -1;
+    while ((match = globalRegex.exec(trimmed)) !== null) {
+      lastIdx = match.index;
+    }
+    if (lastIdx !== -1) {
+      candidates.push({ type: chartType, index: lastIdx });
+    }
+  };
+
+  collectLastIndex(BAR_INTENT_REGEX, "bar");
+  collectLastIndex(PIE_INTENT_REGEX, "pie");
+  collectLastIndex(LINE_INTENT_REGEX, "line");
+
   let type: ChartType = "bar";
-  if (BAR_INTENT_REGEX.test(trimmed)) {
-    type = "bar";
-  } else if (PIE_INTENT_REGEX.test(trimmed)) {
-    type = "pie";
-  } else if (LINE_INTENT_REGEX.test(trimmed)) {
-    type = "line";
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.index - a.index);
+    type = candidates[0].type;
   }
 
   return { type };
@@ -79,7 +107,10 @@ export function mergeChartConfigs(
 ): ChartConfig | undefined {
   if (!llmChart && !promptChart) return undefined;
 
-  const rawType = llmChart?.type ?? promptChart?.type ?? "bar";
+  const rawType =
+    promptChart?.type === "pie" || promptChart?.type === "line"
+      ? promptChart.type
+      : llmChart?.type ?? promptChart?.type ?? "bar";
   const type: ChartType =
     rawType === "bar" || rawType === "pie" || rawType === "line"
       ? rawType
@@ -251,11 +282,18 @@ export function resolveChartData(
     };
   }
 
+  const chartType: ChartType = config?.type ?? "bar";
+
   if (columns.length < 2) {
+    const noun =
+      chartType === "pie"
+        ? "A pie chart"
+        : chartType === "line"
+        ? "A line chart"
+        : "A bar chart";
     return {
       supported: false,
-      reason:
-        "A bar chart requires at least one category column and one numeric value column.",
+      reason: `${noun} requires at least one category column and one numeric value column.`,
     };
   }
 
@@ -358,6 +396,23 @@ export function resolveChartData(
     ? points.slice(0, MAX_CHART_CATEGORIES)
     : points;
 
+  if (chartType === "pie") {
+    if (data.some((d) => d.__yValue < 0)) {
+      return {
+        supported: false,
+        reason: "A pie chart requires non-negative numeric values.",
+      };
+    }
+    const totalSum = data.reduce((sum, d) => sum + d.__yValue, 0);
+    if (totalSum <= 0) {
+      return {
+        supported: false,
+        reason:
+          "A pie chart requires positive numeric values with a non-zero total.",
+      };
+    }
+  }
+
   const isIntegerSeries = data.every((d) => Number.isInteger(d.__yValue));
   const xLabel = config?.xAxisLabel || formatColumnLabel(xKey);
   const yLabel = config?.yAxisLabel || formatColumnLabel(yKey);
@@ -369,7 +424,7 @@ export function resolveChartData(
 
   return {
     supported: true,
-    type: config?.type ?? "bar",
+    type: chartType,
     title,
     xKey,
     yKey,

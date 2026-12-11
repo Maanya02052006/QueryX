@@ -98,6 +98,20 @@ export interface GeneratedStatement {
   destructiveReason?: string;
 }
 
+export interface InsightFinding {
+  label: string;
+  value: string;
+  detail?: string;
+}
+
+export interface DataInsights {
+  summary: string;
+  keyFindings: InsightFinding[];
+  observations: string[];
+  generatedAt: number;
+  isEmptyResult?: boolean;
+}
+
 export interface StatementExecutionResult {
   sql: string;
   summary?: string;
@@ -113,6 +127,8 @@ export interface StatementExecutionResult {
   info?: string;
   error?: string;
   switchedDatabase?: string | null;
+  insights?: DataInsights;
+  insightsError?: string;
 }
 
 export type ChartType = "bar" | "pie" | "line";
@@ -131,6 +147,7 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   createdAt: number;
+  isFollowUp?: boolean;
   statements?: GeneratedStatement[];
   results?: StatementExecutionResult[];
   chart?: ChartConfig;

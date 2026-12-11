@@ -1,14 +1,32 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
   --background: #ffffff;
   --foreground: #111113;
   --surface: #f8f8f7;
+  --surface-elevated: #ffffff;
   --surface-hover: #f1f1ef;
   --border: #e5e5e3;
   --border-strong: #d4d4d0;
   --muted: #6b6b73;
   --accent: #1d4ed8;
+  --scrollbar-thumb: #d9d9d6;
+  --scrollbar-thumb-hover: #bcbcb8;
+}
+
+.dark {
+  --background: #0c0c0e;
+  --foreground: #f4f4f6;
+  --surface: #141417;
+  --surface-elevated: #18181c;
+  --surface-hover: #1f1f24;
+  --border: #27272e;
+  --border-strong: #363640;
+  --muted: #9a9aa6;
+  --accent: #3b82f6;
+  --scrollbar-thumb: #32323b;
+  --scrollbar-thumb-hover: #464652;
 }
 
 @theme inline {
@@ -25,7 +43,7 @@ body {
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
-/* Subtle custom scrollbars for light theme */
+/* Subtle custom scrollbars for light & dark themes */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -36,10 +54,10 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #d9d9d6;
+  background: var(--scrollbar-thumb);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #bcbcb8;
+  background: var(--scrollbar-thumb-hover);
 }

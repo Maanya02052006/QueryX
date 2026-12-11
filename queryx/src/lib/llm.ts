@@ -1,5 +1,17 @@
-import type { AiConfig, ChartConfig, ChartType, EnvAiStatus } from "@/types";
+import type {
+  AiConfig,
+  ChartConfig,
+  ChartType,
+  DataInsights,
+  EnvAiStatus,
+  StatementExecutionResult,
+} from "@/types";
 import { splitSqlStatements } from "@/lib/sql-safety";
+import {
+  buildEmptyResultInsights,
+  computeDatasetProfile,
+  parseInsightsJsonResponse,
+} from "@/lib/insights-utils";
 
 export interface LlmSqlOutput {
   reply: string;
@@ -45,17 +57,19 @@ RULES:
    - Creating tables: use clean MySQL types (INT AUTO_INCREMENT PRIMARY KEY, VARCHAR(255), DECIMAL(10,2), TEXT, BOOLEAN, DATETIME/TIMESTAMP DEFAULT CURRENT_TIMESTAMP) and proper FOREIGN KEY constraints where implied.
    - Editing data or schema: INSERT INTO, UPDATE ... WHERE, DELETE ... WHERE, ALTER TABLE ...
    - Retrieving data: SELECT with clear column aliases, joins, aggregations, and sensible ordering. For open-ended browse queries, include a reasonable LIMIT (e.g. LIMIT 100) unless the user asks for everything or an aggregate.
-   - Charts & visualizations: QueryX automatically renders graphical bar charts from query results when requested (do NOT say you cannot generate charts). When the user asks for a chart, graph, plot, or distribution visualization, write a clean aggregated SELECT query returning the category column (e.g., address) and numeric metric column (e.g., COUNT(*) AS student_count), and optionally include a "chart" object at the top level of the JSON:
+   - Charts & visualizations: QueryX automatically renders graphical bar and pie charts from query results when requested (do NOT say you cannot generate charts). ONLY include the "chart" object when the user's CURRENT message explicitly requests a chart, graph, plot, or visualization (never carry over a chart from a previous turn unless requested again). When requested, write a clean aggregated SELECT query returning the category column (e.g., address) and numeric metric column (e.g., COUNT(*) AS student_count), and optionally include a "chart" object at the top level of the JSON:
      "chart": {
-       "type": "bar",
+       "type": "bar | pie",
        "title": "Concise chart title",
        "xAxisKey": "exact_category_column_alias",
        "yAxisKey": "exact_numeric_column_alias",
        "xAxisLabel": "Readable X-axis label",
        "yAxisLabel": "Readable Y-axis label"
      }
+     Set "type" to "pie" when the user asks for a pie or donut chart, and "bar" otherwise.
+   - Conversational follow-ups: Prior turns in the conversation may include previous user questions, generated SQL, and returned result previews/insights. When the user asks a follow-up question referencing earlier turns (e.g., "those students", "that year", "the highest one", "show only them", "now group them by blood group", "compare the results with the previous year"), resolve those references accurately from the conversation context and generate a valid MySQL query against the LIVE DATABASE CONTEXT (for example, adding the relevant WHERE filter, ORDER BY ... DESC LIMIT 1, updated GROUP BY, or period comparison).
 4. Use ONLY databases, tables, and columns that exist in the LIVE DATABASE CONTEXT (or that you are creating earlier in the same "statements" array).
-5. If the user asks a pure question about the schema or needs clarification before writing SQL, set "statements": [] and answer helpfully in "reply".
+5. If the user asks a pure question about the schema, or refers to prior context that is missing or ambiguous in the current conversation, set "statements": [] and ask a concise clarifying question in "reply".
 6. Keep "reply" crisp, direct, and free of filler.`;
 }
 
@@ -169,14 +183,22 @@ function resolveApiKey(aiConfig: AiConfig): string {
   }
 }
 
-export async function generateSqlFromPrompt(params: {
+async function callAiProvider(params: {
+  systemPrompt: string;
+  history?: ChatTurnInput[];
   prompt: string;
-  history: ChatTurnInput[];
-  schemaText: string;
   aiConfig: AiConfig;
-}): Promise<LlmSqlOutput> {
-  const { prompt, history, schemaText, aiConfig } = params;
-  const systemPrompt = buildSystemPrompt(schemaText);
+  temperature?: number;
+  maxTokens?: number;
+}): Promise<string> {
+  const {
+    systemPrompt,
+    history = [],
+    prompt,
+    aiConfig,
+    temperature = 0.1,
+    maxTokens = 2048,
+  } = params;
   const apiKey = resolveApiKey(aiConfig);
   const trimmedHistory = history.slice(-10);
 
@@ -198,7 +220,10 @@ export async function generateSqlFromPrompt(params: {
     ];
 
     // Ensure Gemini contents start with 'user' and alternate cleanly without empty/duplicate consecutive roles
-    const contents: Array<{ role: "user" | "model"; parts: Array<{ text: string }> }> = [];
+    const contents: Array<{
+      role: "user" | "model";
+      parts: Array<{ text: string }>;
+    }> = [];
     for (const item of rawContents) {
       if (contents.length === 0 && item.role !== "user") continue;
       const last = contents[contents.length - 1];
@@ -220,7 +245,7 @@ export async function generateSqlFromPrompt(params: {
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents,
           generationConfig: {
-            temperature: 0.1,
+            temperature,
             responseMimeType: "application/json",
           },
         }),
@@ -229,7 +254,9 @@ export async function generateSqlFromPrompt(params: {
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");
-      throw new Error(`Gemini error (${res.status}): ${errBody || res.statusText}`);
+      throw new Error(
+        `Gemini error (${res.status}): ${errBody || res.statusText}`
+      );
     }
 
     const data = (await res.json()) as {
@@ -238,11 +265,13 @@ export async function generateSqlFromPrompt(params: {
       }>;
     };
     const text =
-      data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+      data.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text ?? "")
+        .join("") ?? "";
     if (!text) {
       throw new Error("Gemini returned an empty response.");
     }
-    return parseLlmJsonResponse(text);
+    return text;
   }
 
   if (aiConfig.provider === "anthropic") {
@@ -269,8 +298,8 @@ export async function generateSqlFromPrompt(params: {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 2048,
-        temperature: 0.1,
+        max_tokens: maxTokens,
+        temperature,
         system: systemPrompt,
         messages,
       }),
@@ -278,7 +307,9 @@ export async function generateSqlFromPrompt(params: {
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");
-      throw new Error(`Anthropic error (${res.status}): ${errBody || res.statusText}`);
+      throw new Error(
+        `Anthropic error (${res.status}): ${errBody || res.statusText}`
+      );
     }
 
     const data = (await res.json()) as {
@@ -292,7 +323,7 @@ export async function generateSqlFromPrompt(params: {
     if (!text) {
       throw new Error("Anthropic returned an empty response.");
     }
-    return parseLlmJsonResponse(text);
+    return text;
   }
 
   // OpenAI, Ollama, or Custom OpenAI-compatible
@@ -332,7 +363,7 @@ export async function generateSqlFromPrompt(params: {
   const body: Record<string, unknown> = {
     model,
     messages,
-    temperature: 0.1,
+    temperature,
   };
   if (aiConfig.provider === "openai") {
     body.response_format = { type: "json_object" };
@@ -358,5 +389,225 @@ export async function generateSqlFromPrompt(params: {
   if (!text) {
     throw new Error("AI model returned an empty response.");
   }
+  return text;
+}
+
+export async function generateSqlFromPrompt(params: {
+  prompt: string;
+  history: ChatTurnInput[];
+  schemaText: string;
+  aiConfig: AiConfig;
+}): Promise<LlmSqlOutput> {
+  const { prompt, history, schemaText, aiConfig } = params;
+  const text = await callAiProvider({
+    systemPrompt: buildSystemPrompt(schemaText),
+    history,
+    prompt,
+    aiConfig,
+    temperature: 0.1,
+  });
   return parseLlmJsonResponse(text);
+}
+
+function buildInsightsSystemPrompt(): string {
+  return `You are QueryX Data Insights, a strictly factual SQL data analyst.
+Analyze the provided SQL query, verified column statistics, and returned rows, then return ONLY a valid JSON object matching this exact shape (no markdown outside JSON):
+{
+  "summary": "A concise 1-2 sentence overview of the actual returned query results.",
+  "keyFindings": [
+    { "label": "Short metric label", "value": "Exact formatted value", "detail": "Optional short context" }
+  ],
+  "observations": [
+    "2 to 3 concise, interesting, data-backed observations."
+  ]
+}
+
+STRICT GROUNDING RULES:
+1. Base EVERY number, total, sum, average, percentage, minimum, maximum, category name, and date range STRICTLY on the VERIFIED DATASET PROFILE and SAMPLE ROWS provided.
+2. NEVER invent values, extrapolate unseen records, or guess causes outside the returned data.
+3. Prefer verified aggregate statistics from VERIFIED DATASET PROFILE:
+   - Include total rows (and note if truncated preview).
+   - For numeric non-ID columns: highlight totals/sums, averages, and highest/lowest values (with their category label when provided).
+   - For categorical/grouped distributions: highlight dominant categories, comparisons, and exact percentages/shares when meaningful.
+   - For date columns: highlight the earliest-to-latest date span and distinct dates.
+   - For text-only or metadata results (e.g., SHOW TABLES, DESCRIBE, lists): summarize distinct values, common patterns, and completeness/nulls.
+4. Keep "keyFindings" to 3-5 concise cards and "observations" to 2-3 clear sentences.`;
+}
+
+/**
+ * Generate strictly data-grounded AI insights for a successful tabular SQL query result.
+ */
+export async function generateInsightsFromResult(params: {
+  result: StatementExecutionResult;
+  userPrompt?: string;
+  aiConfig: AiConfig;
+}): Promise<DataInsights> {
+  const { result, userPrompt, aiConfig } = params;
+  const rows = result.rows ?? [];
+  if (rows.length === 0) {
+    return buildEmptyResultInsights(result.sql);
+  }
+
+  const profile = computeDatasetProfile(result);
+  const promptPayload = {
+    userQuestion: userPrompt?.trim() || undefined,
+    sql: result.sql,
+    durationMs: result.durationMs,
+    verifiedProfile: {
+      rowCount: profile.rowCount,
+      totalReturned: profile.totalReturned,
+      truncatedPreview: profile.truncated,
+      columns: profile.columns,
+      columnStats: profile.columnStats,
+    },
+    sampleRows: profile.sampleRows,
+  };
+
+  const text = await callAiProvider({
+    systemPrompt: buildInsightsSystemPrompt(),
+    prompt: `Analyze this SQL result strictly using the verified statistics and sample rows:\n${JSON.stringify(
+      promptPayload
+    )}`,
+    aiConfig,
+    temperature: 0.1,
+    maxTokens: 1200,
+  });
+
+  return parseInsightsJsonResponse(text);
+}
+
+export interface AiValidationResult {
+  valid: boolean;
+  message: string;
+}
+
+/**
+ * Validate an AI provider configuration (key presence, base URL format, and
+ * lightweight provider endpoint check where supported) without exposing credentials.
+ */
+export async function validateAiConfig(
+  aiConfig: AiConfig
+): Promise<AiValidationResult> {
+  const model = aiConfig.model?.trim();
+  if (!model) {
+    return { valid: false, message: "Please enter a model identifier." };
+  }
+
+  const apiKey = resolveApiKey(aiConfig);
+  const isOllama = aiConfig.provider === "ollama";
+
+  if (!isOllama && !apiKey) {
+    return {
+      valid: false,
+      message: `No API key configured for ${aiConfig.provider}. Enter a key or configure it in .env.local.`,
+    };
+  }
+
+  if (aiConfig.provider === "gemini") {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}?key=${encodeURIComponent(apiKey)}`,
+        { method: "GET", signal: AbortSignal.timeout(6000) }
+      );
+      if (!res.ok) {
+        return {
+          valid: false,
+          message:
+            res.status === 404
+              ? `Gemini model "${model}" was not found.`
+              : `Gemini validation failed (HTTP ${res.status}). Check your API key and model.`,
+        };
+      }
+      return {
+        valid: true,
+        message: `Gemini configuration verified for model "${model}".`,
+      };
+    } catch {
+      return {
+        valid: false,
+        message: "Could not reach Gemini API to validate configuration.",
+      };
+    }
+  }
+
+  if (aiConfig.provider === "anthropic") {
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/models", {
+        method: "GET",
+        headers: {
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) {
+        return {
+          valid: false,
+          message: `Anthropic validation failed (HTTP ${res.status}). Check your API key.`,
+        };
+      }
+      return {
+        valid: true,
+        message: `Anthropic API key verified for model "${model}".`,
+      };
+    } catch {
+      return {
+        valid: false,
+        message: "Could not reach Anthropic API to validate configuration.",
+      };
+    }
+  }
+
+  const rawBaseUrl = (
+    aiConfig.baseUrl?.trim() ||
+    (isOllama
+      ? process.env.OLLAMA_BASE_URL?.trim() || "http://127.0.0.1:11434/v1"
+      : "https://api.openai.com/v1")
+  ).replace(/\/+$/, "");
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawBaseUrl);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      throw new Error("Invalid protocol");
+    }
+  } catch {
+    return {
+      valid: false,
+      message: "Base URL must be a valid http:// or https:// URL.",
+    };
+  }
+
+  try {
+    const headers: Record<string, string> = {};
+    if (apiKey && !isOllama) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+    const res = await fetch(`${parsedUrl.toString().replace(/\/+$/, "")}/models`, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) {
+      return {
+        valid: false,
+        message: `${aiConfig.provider} validation failed (HTTP ${res.status}). Check your endpoint and credentials.`,
+      };
+    }
+    return {
+      valid: true,
+      message: `${
+        isOllama ? "Ollama endpoint" : `${aiConfig.provider} configuration`
+      } reachable for model "${model}".`,
+    };
+  } catch {
+    return {
+      valid: false,
+      message: isOllama
+        ? `Could not reach Ollama at ${rawBaseUrl}. Make sure Ollama is running.`
+        : `Could not reach ${aiConfig.provider} endpoint to validate configuration.`,
+    };
+  }
 }

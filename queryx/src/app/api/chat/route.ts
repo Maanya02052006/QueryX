@@ -70,10 +70,10 @@ export async function POST(request: Request) {
       aiConfig,
     });
 
-    const chart = mergeChartConfigs(
-      generated.chart,
-      detectChartRequest(prompt)
-    );
+    const promptChart = detectChartRequest(prompt);
+    const chart = promptChart
+      ? mergeChartConfigs(generated.chart, promptChart)
+      : undefined;
 
     const classifiedStatements: GeneratedStatement[] =
       generated.statements.map((item) => {
